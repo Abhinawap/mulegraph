@@ -550,8 +550,9 @@ def run_score(cfg: ScoreConfig) -> tuple[Path, Path, Path, list[str]]:
     if not today.any():
         raise ValueError(f"batch {cfg.batch} has no {data.task}s in {data.meta.dataset} to score")
     proba = model.predict_proba(data, feats, idx)
+    store = cache_dir / "health"  # calibrated flag levels, keyed by every input (#113)
     health = score_batches(
-        feats.values[idx], proba, batch, ref_batches, cfg.health, threshold=threshold
+        feats.values[idx], proba, batch, ref_batches, cfg.health, threshold=threshold, cache=store
     )
 
     units, scores = idx[today], proba[today]

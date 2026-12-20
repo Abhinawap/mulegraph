@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 from scipy.stats import ks_2samp
 
@@ -16,29 +18,37 @@ def _check_2d(ref: np.ndarray, cur: np.ndarray) -> None:
         raise ValueError("ref and cur must both be non-empty")
 
 
+def _psi_col(r: np.ndarray, c: np.ndarray, q: np.ndarray) -> float:
+    cuts = np.unique(np.quantile(r, q))
+    # Bins are (a, b], cut at every distinct reference quantile but the maximum, so a
+    # constant or binary column still gets a cut at its value and anything larger lands
+    # in a bin the reference never occupied. No cut is nudged with nextafter: snapml
+    # sets flush-to-zero for the process, and a subnormal cut above 0.0 collapses onto it.
+    inner = cuts[:-1] if cuts.size > 1 else cuts
+    rc = np.bincount(np.digitize(r, inner, right=True), minlength=inner.size + 1)
+    cc = np.bincount(np.digitize(c, inner, right=True), minlength=inner.size + 1)
+    rf, cf = np.clip(rc / r.shape[0], EPS, None), np.clip(cc / c.shape[0], EPS, None)
+    return float(np.sum((cf - rf) * np.log(cf / rf)))
+
+
 def psi(ref: np.ndarray, cur: np.ndarray, bins: int = 10) -> np.ndarray:
     """Population stability index per column, with bins cut at reference quantiles."""
     _check_2d(ref, cur)
-    out = np.zeros(ref.shape[1], dtype=np.float64)
     q = np.linspace(0.0, 1.0, bins + 1)
-    for k in range(ref.shape[1]):
-        cuts = np.unique(np.quantile(ref[:, k], q))
-        # Bins are (a, b], cut at every distinct reference quantile but the maximum, so a
-        # constant or binary column still gets a cut at its value and anything larger lands
-        # in a bin the reference never occupied. No cut is nudged with nextafter: snapml
-        # sets flush-to-zero for the process, and a subnormal cut above 0.0 collapses onto it.
-        inner = cuts[:-1] if cuts.size > 1 else cuts
-        r = np.bincount(np.digitize(ref[:, k], inner, right=True), minlength=inner.size + 1)
-        c = np.bincount(np.digitize(cur[:, k], inner, right=True), minlength=inner.size + 1)
-        r, c = np.clip(r / ref.shape[0], EPS, None), np.clip(c / cur.shape[0], EPS, None)
-        out[k] = float(np.sum((c - r) * np.log(c / r)))
-    return out
+    # Columns are independent and numpy drops the GIL, so threads cut wall time (#113). The
+    # pool is made here, by the calling thread, so its workers inherit snapml's flush-to-zero.
+    with ThreadPoolExecutor() as pool:
+        cols = pool.map(lambda k: _psi_col(ref[:, k], cur[:, k], q), range(ref.shape[1]))
+        return np.array(list(cols), dtype=np.float64)
 
 
 def ks_frac(ref: np.ndarray, cur: np.ndarray, alpha: float = 0.01) -> float:
     """Fraction of columns whose two-sample KS test rejects at ``alpha``."""
     _check_2d(ref, cur)
-    p = np.array([ks_2samp(ref[:, k], cur[:, k]).pvalue for k in range(ref.shape[1])])
+    with ThreadPoolExecutor() as pool:  # as in psi (#113)
+        p = np.array(
+            list(pool.map(lambda k: ks_2samp(ref[:, k], cur[:, k]).pvalue, range(ref.shape[1])))
+        )
     return float((p < alpha).mean())
 
 

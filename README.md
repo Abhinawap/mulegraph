@@ -70,7 +70,7 @@ figures from it and the Elliptic tables.
 ## What it does
 
 ```bash
-uv run mulegraph score --config configs/amlworld_score.yaml   # one day of AMLworld, ~3 min, ~6 GB RAM
+uv run mulegraph score --config configs/amlworld_score.yaml   # one day of AMLworld, ~1.5 min once the model is cached, ~6 GB RAM
 ```
 
 The tool scores one day of transactions and hands an analyst a ranked queue of alerts, each with
