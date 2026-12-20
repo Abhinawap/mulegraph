@@ -26,6 +26,7 @@ DRIFT_E2E = (
 )
 SCORE_E2E = "tests/test_score.py::test_queue_is_ranked_and_cut_at_the_validation_threshold"
 REUSE = "tests/test_score.py::test_a_second_batch_reuses_the_deployed_model"
+LEVEL_CACHE = "tests/test_drift.py::test_cached_flag_levels_are_reused_only_for_identical_inputs"
 STATUS_E2E = "tests/test_score.py::test_status_follows_the_alert_flag_at_the_validation_threshold"
 #: The threshold searched on the test rows in scope, which no guarded site may use.
 ON_TEST = "choose_threshold(test.y, test.proba)[0]"
@@ -477,7 +478,8 @@ MUTANTS = [
         "health file written from a second health check at a test-F1 KS level (PR-R2)",
         "mulegraph/pipeline.py",
         HEALTH_SITE,
-        "cfg.health, threshold=threshold).pipe(lambda _h: "
+        # **_k takes the call's trailing cache= argument, which .pipe hands the lambda.
+        "cfg.health, threshold=threshold).pipe(lambda _h, **_k: "
         f"{MONITOR}.score_batches("
         "feats.values[idx], proba, batch, ref_batches, "
         'cfg.health.model_copy(update={"ks_alpha": '
@@ -794,6 +796,38 @@ MUTANTS = [
         f' compute_metrics(test.y, test.proba, {ON_TEST}, ["f1"]).items()'
         " if f'diag_{k}' in diagnostics}},",
         (LOGGED_F1,),
+    ),
+    # The calibrated flag-level cache (#113): with an entry gone from its key, levels computed
+    # at another threshold, scores, code or FP mode are served for this one.
+    *(
+        Mutant(
+            f"health flag-level cache key without {what}",
+            "mulegraph/drift/monitor.py",
+            site,
+            broken,
+            (LEVEL_CACHE,),
+        )
+        for what, site, broken in (
+            ("the threshold", '                "threshold": threshold,\n', ""),
+            ("its inputs", 'path = cache / f"{key}.json"', 'path = cache / "levels.json"'),
+            (
+                "the scores",
+                '{"values": values[ref], "proba": proba[ref], "batch": batch[ref]}',
+                '{"values": values[ref], "batch": batch[ref]}',
+            ),
+            ("the reference rows", '{"values": values[ref], ', "{"),
+            ("the reference batches", ', "batch": batch[ref]}', "}"),
+            ("the detector settings", '"cfg": cfg.model_dump(),', ""),
+            ("the detector code", '"code": hash_files(', '"_code": 0 and hash_files('),
+            (
+                "detectors.py",
+                '[Path(__file__), Path(__file__).with_name("detectors.py")]',
+                "[Path(__file__)]",
+            ),
+            ("the numpy version", '"numpy": np.__version__,', ""),
+            ("the scipy version", '"scipy": scipy.__version__,', ""),
+            ("flush-to-zero", '"flush_to_zero": _flush_to_zero(),', ""),
+        )
     ),
 ]
 

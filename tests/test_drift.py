@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import inspect
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -14,6 +15,7 @@ import pytest
 from mulegraph import pipeline
 from mulegraph.config import DetectorConfig, DriftConfig, DriftRunConfig
 from mulegraph.data import load_dataset
+from mulegraph.drift import detectors, monitor
 from mulegraph.drift.detectors import alert_shift, conf_shift, ks_frac, psi
 from mulegraph.drift.monitor import DETECTORS, lead_time, score_batches
 from mulegraph.eval.threshold import choose_threshold
@@ -144,6 +146,55 @@ def test_calibrated_thresholds_are_the_reference_noise_floor() -> None:
 
     with pytest.raises(ValueError, match="two populated reference batches"):
         score_batches(values, proba, batch, [1], DetectorConfig(calibrate=True), threshold=0.5)
+
+
+def test_cached_flag_levels_are_reused_only_for_identical_inputs(tmp_path: Path) -> None:
+    """#113: a cache hit equals the computed table; a changed input never reads the old file."""
+    rng = np.random.default_rng(2)
+    batch = np.repeat([1, 2, 3, 10], 300)
+    values, proba = rng.normal(size=(1200, 3)), rng.uniform(size=1200)
+    cfg = DetectorConfig(calibrate=True)
+    want = score_batches(values, proba, batch, [1, 2, 3], cfg, threshold=0.5)
+    for _ in range(2):  # a miss that writes the file, then a hit that reads it
+        got = score_batches(values, proba, batch, [1, 2, 3], cfg, threshold=0.5, cache=tmp_path)
+        pd.testing.assert_frame_equal(got, want)
+    (level_file,) = tmp_path.iterdir()
+    level_file.write_text('{"psi": 9.0, "ks": 9.0, "conf": 9.0, "alert": 9.0}')
+    hit = score_batches(values, proba, batch, [1, 2, 3], cfg, threshold=0.5, cache=tmp_path)
+    assert hit["threshold"].tolist() == [9.0] * 4  # the file is what a hit returns
+
+    nudged = values.copy()
+    nudged[batch == 1, 0] += 0.5
+    regrouped = np.repeat([1, 2, 3, 10], [200, 400, 300, 300])  # same reference rows, re-split
+    changed = [
+        (nudged, proba, batch, cfg, 0.5),
+        (values, np.where(batch == 1, proba / 2, proba), batch, cfg, 0.5),
+        (values, proba, regrouped, cfg, 0.5),
+        (values, proba, batch, cfg.model_copy(update={"bins": 5}), 0.5),
+        (values, proba, batch, cfg, 0.4),
+    ]
+    for v, p, b, c, t in changed:
+        fresh = score_batches(v, p, b, [1, 2, 3], c, threshold=t)
+        assert not fresh["threshold"].equals(want["threshold"])  # each change moves a level
+        got = score_batches(v, p, b, [1, 2, 3], c, threshold=t, cache=tmp_path)
+        pd.testing.assert_frame_equal(got, fresh)
+    assert len(list(tmp_path.iterdir())) == 1 + len(changed)
+    # Same inputs under other detector code, numpy, scipy or flush-to-zero: a new file each.
+    for patch in (
+        mock.patch.object(monitor, "hash_files", return_value="other code"),
+        mock.patch.object(np, "__version__", "0"),
+        mock.patch.object(monitor, "scipy", SimpleNamespace(__version__="0")),
+        mock.patch.object(monitor, "_flush_to_zero", return_value=not monitor._flush_to_zero()),
+    ):
+        with patch:
+            got = score_batches(values, proba, batch, [1, 2, 3], cfg, threshold=0.5, cache=tmp_path)
+        pd.testing.assert_frame_equal(got, want)
+    assert len(list(tmp_path.iterdir())) == 5 + len(changed)
+    # The code entry hashes both files that compute the levels.
+    with mock.patch.object(monitor, "hash_files", wraps=monitor.hash_files) as spy:
+        score_batches(values, proba, batch, [1, 2, 3], cfg, threshold=0.5, cache=tmp_path)
+    code = [Path(monitor.__file__), Path(detectors.__file__)]
+    assert [list(c.args) for c in spy.call_args_list] == [[code]]
 
 
 @pytest.fixture

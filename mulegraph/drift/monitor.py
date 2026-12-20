@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
+import scipy
 
 from mulegraph.config import DetectorConfig
 from mulegraph.drift.detectors import alert_shift, conf_shift, ks_frac, psi
+from mulegraph.util import hash_arrays, hash_files, write_json
 
 
 class Detector(NamedTuple):
@@ -54,6 +58,56 @@ DETECTORS = MappingProxyType(
 )
 
 
+def _flush_to_zero() -> bool:
+    """Whether snapml's flush-to-zero is on; only runs that build features import it (#113)."""
+    return bool(np.float64(5e-324) + 0.0 == 0.0)
+
+
+def _calibrated(
+    values: np.ndarray,
+    proba: np.ndarray,
+    batch: np.ndarray,
+    ref_batches: np.ndarray,
+    cfg: DetectorConfig,
+    threshold: float,
+    cache: Path | None,
+) -> dict[str, float]:
+    """Each detector's largest leave-one-out score inside the reference (PR-R2, #113)."""
+    ref = np.isin(batch, ref_batches)
+    present = [b for b in ref_batches if (batch == b).any()]
+    if len(present) < 2:
+        raise ValueError("calibrate needs at least two populated reference batches")
+    path = None
+    if cache is not None:
+        # Keyed by everything the levels are computed from, detector code included, so a
+        # changed input or scorer can never be served levels from before the change.
+        key = hash_arrays(
+            {"values": values[ref], "proba": proba[ref], "batch": batch[ref]},
+            extra={
+                "cfg": cfg.model_dump(),
+                "threshold": threshold,
+                "code": hash_files([Path(__file__), Path(__file__).with_name("detectors.py")]),
+                "numpy": np.__version__,
+                "scipy": scipy.__version__,
+                "flush_to_zero": _flush_to_zero(),
+            },
+        )
+        path = cache / f"{key}.json"
+        if path.is_file():
+            return json.loads(path.read_text())
+    scores: dict[str, list[float]] = {name: [] for name in cfg.detectors}
+    for b in present:
+        # One leave-one-out slice per batch, shared by every detector.
+        rest, cur = ref & (batch != b), batch == b
+        rx, cx, rp, cp = values[rest], values[cur], proba[rest], proba[cur]
+        for name in cfg.detectors:
+            scores[name].append(DETECTORS[name].score(rx, cx, rp, cp, cfg, threshold))
+    levels = {name: max(s) for name, s in scores.items()}
+    if path is not None:
+        write_json(path, levels)  # a torn write loses its closing brace and fails to load
+    return levels
+
+
 def score_batches(
     values: np.ndarray,
     proba: np.ndarray,
@@ -62,12 +116,14 @@ def score_batches(
     cfg: DetectorConfig,
     *,
     threshold: float,
+    cache: Path | None = None,
 ) -> pd.DataFrame:
     """Score every non-reference batch against the reference batches; rows are all units.
 
     With ``cfg.calibrate`` the threshold is each detector's largest leave-one-out score inside
     the reference window, so a batch is flagged only when it differs from the reference more
-    than the reference batches differ from each other. Labels are never seen (PR-R2).
+    than the reference batches differ from each other; ``cache`` keeps those levels on disk.
+    Labels are never seen (PR-R2).
     """
     ref_batches = np.asarray(ref_batches)
     ref = np.isin(batch, ref_batches)
@@ -76,26 +132,13 @@ def score_batches(
     detectors = {name: DETECTORS[name] for name in cfg.detectors}
     thresholds = {name: getattr(cfg, d.flag) for name, d in detectors.items()}
     if cfg.calibrate:
-        present = [b for b in ref_batches if (batch == b).any()]
-        if len(present) < 2:
-            raise ValueError("calibrate needs at least two populated reference batches")
-        for name, d in detectors.items():
-            thresholds[name] = max(
-                d.score(
-                    values[ref & (batch != b)],
-                    values[batch == b],
-                    proba[ref & (batch != b)],
-                    proba[batch == b],
-                    cfg,
-                    threshold,
-                )
-                for b in present
-            )
+        thresholds.update(_calibrated(values, proba, batch, ref_batches, cfg, threshold, cache))
+    rx, rp = values[ref], proba[ref]
     rows = []
     for b in np.unique(batch[~ref]):
         cur = batch == b
         for name, d in detectors.items():
-            s = d.score(values[ref], values[cur], proba[ref], proba[cur], cfg, threshold)
+            s = d.score(rx, values[cur], rp, proba[cur], cfg, threshold)
             rows.append((name, int(b), s, s > thresholds[name], thresholds[name]))
     return pd.DataFrame(rows, columns=["detector", "batch_id", "score", "flagged", "threshold"])
 
